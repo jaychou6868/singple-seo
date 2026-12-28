@@ -43,5 +43,17 @@ test('seo-video 依開關分派：openai 走 transcribeVideoOpenAI，其他走�
 
 test('每段都埋點、feature 跟主站估表一致', () => {
   const s = readFileSync('src/services/transcribe-openai.ts', 'utf8');
-  assert.match(s, /reportUsage\(\{\s*feature: 'seo-video-transcribe',\s*provider: 'openai'/);
+  assert.match(s, /reportUsage\(\{\s*feature: 'seo-video-transcribe',\s*provider: AI_PROVIDER/);
+});
+
+test('有橋接鑰匙就打橋接的轉錄網址、記成訂閱制', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const code = "import('./src/services/transcribe-openai.ts').then(async m => { const g = await import('./src/services/aiGateway.ts'); console.log(JSON.stringify([m.TRANSCRIBE_URL, m.OPENAI_TRANSCRIBE_MODEL, g.AI_PROVIDER])); })";
+  const run = (extra: Record<string, string>) => JSON.parse(execFileSync(process.execPath, [...process.execArgv.filter((a) => a !== '--test'), '-e', code], {
+    env: { PATH: process.env.PATH ?? '', ...extra }, encoding: 'utf8',
+  }).trim().split('\n').pop()!);
+  assert.deepEqual(run({ AI_GATEWAY_KEY: 'k', AI_GATEWAY_URL: 'http://b:8000/v1/chat/completions' }),
+    ['http://b:8000/v1/audio/transcriptions', 'chatgpt-transcribe', 'chatgpt-subscription']);
+  assert.deepEqual(run({}),
+    ['https://api.openai.com/v1/audio/transcriptions', 'gpt-4o-mini-transcribe', 'openai']);
 });

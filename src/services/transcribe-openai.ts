@@ -4,6 +4,8 @@
  * 2026-11-23 搬到新主機（2 核）：容器內 faster-whisper 會吃滿 CPU，加這個開關可改回 OpenAI。
  *   - gpt-4o transcribe 系列輸出 2048 token 上限會靜默截斷 → 音軌一律切 ≤5 分鐘段
  *   - 每段 reportUsage（按量計費，記帳鐵律；feature 與主站估表 seo-video-transcribe 一致）
+ *   - 有設 AI_GATEWAY_KEY（2026-12-28）→ 同一條分段流程改打 AI 橋接，走 ChatGPT 訂閱、沒有按量費用；
+ *     失敗就報錯，不退回按量 API（那個帳號餘額已歸零）
  *   - 沒設或其他值 → seo-video.ts 照舊走容器內 faster-whisper
  * 本檔沒有 import 期副作用（不連資料庫），測試可直接 import。
  */
@@ -12,11 +14,16 @@ import { promisify } from 'node:util';
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { reportUsage } from './usage-reporter.js';
+import { AI_CHAT_KEY, AI_CHAT_URL, AI_PROVIDER, USING_GATEWAY } from './aiGateway.js';
 
 const execFileAsync = promisify(execFile);
 
 export const TRANSCRIBE_BACKEND = (process.env.TRANSCRIBE_BACKEND || 'local').trim().toLowerCase();
-export const OPENAI_TRANSCRIBE_MODEL = process.env.OPENAI_TRANSCRIBE_MODEL || 'gpt-4o-mini-transcribe';
+/** 橋接不看 model（訂閱端點只有一種），這個名字只用來記帳。 */
+export const OPENAI_TRANSCRIBE_MODEL = USING_GATEWAY
+  ? 'chatgpt-transcribe'
+  : process.env.OPENAI_TRANSCRIBE_MODEL || 'gpt-4o-mini-transcribe';
+export const TRANSCRIBE_URL = AI_CHAT_URL.replace(/\/chat\/completions$/, '/audio/transcriptions');
 export const AUDIO_CHUNK_SECONDS = 300;
 
 /** 抽音軌 → 單聲道 16kHz 64kbps mp3，按 AUDIO_CHUNK_SECONDS 分段（OpenAI 轉錄用） */
@@ -31,10 +38,10 @@ export async function extractAudioChunks(videoPath: string, dir: string): Promis
   return files.map((f) => path.join(dir, f));
 }
 
-/** 單段音訊 → OpenAI 逐字稿（gpt-4o-mini-transcribe 輸出繁體，跟本地路徑轉繁後一致） */
+/** 單段音訊 → 逐字稿（兩條路都回繁體：gpt-4o-mini-transcribe 本來就是，橋接會轉好） */
 export async function transcribeChunkOpenAI(file: string): Promise<{ text: string; inputTokens: number | null; outputTokens: number | null }> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error('TRANSCRIBE_BACKEND=openai 但 OPENAI_API_KEY 未設定');
+  const apiKey = AI_CHAT_KEY;
+  if (!apiKey) throw new Error('TRANSCRIBE_BACKEND=openai 但 AI_GATEWAY_KEY / OPENAI_API_KEY 皆未設定');
   const buf = await readFile(file);
   const fd = new FormData();
   fd.append('file', new Blob([new Uint8Array(buf)], { type: 'audio/mpeg' }), path.basename(file));
@@ -43,7 +50,7 @@ export async function transcribeChunkOpenAI(file: string): Promise<{ text: strin
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 300000);
   try {
-    const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+    const res = await fetch(TRANSCRIBE_URL, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}` },
       body: fd,
@@ -81,7 +88,7 @@ export async function transcribeVideoOpenAI(
     const chunkSeconds = Math.max(0, Math.min(AUDIO_CHUNK_SECONDS, Math.round(durationSec - i * AUDIO_CHUNK_SECONDS)));
     reportUsage({
       feature: 'seo-video-transcribe',
-      provider: 'openai',
+      provider: AI_PROVIDER,
       model: OPENAI_TRANSCRIBE_MODEL,
       promptTokens: r.inputTokens,
       completionTokens: r.outputTokens,
