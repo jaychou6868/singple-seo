@@ -12,7 +12,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { reportUsage } from './usage-reporter.js';
-import { AI_CHAT_URL, AI_CHAT_KEY, AI_PROVIDER } from './aiGateway.js';
+import { subscriptionCopy, COPY_MODEL, COPY_PROVIDER } from './aiGateway.js';
 
 export type NLPMode = 'naive' | 'local' | 'global' | 'hybrid' | 'mix';
 
@@ -709,7 +709,7 @@ export function formatArchitectAsPrompt(architect: ArchitectResult, maxLength = 
 }
 
 // ═══════════════════════════════════════════════════════════
-// Answer translator — academic → Karen plain hint (gpt-5.6-terra)
+// Answer translator — academic → Karen plain hint (GPT-6.3 Astra)
 // 2026-07-10 Gemini key 全作廢 → 遷移 OpenAI（對齊 singple-autoreply 同名函式先例）
 // ═══════════════════════════════════════════════════════════
 
@@ -737,37 +737,14 @@ export async function academicToKaren(
 ): Promise<string> {
   if (!academicAnswer || academicAnswer.trim().length < 50) return academicAnswer;
 
-  const apiKey = AI_CHAT_KEY;
-  if (!apiKey) {
-    console.warn('[nlp_kb] OPENAI_API_KEY not set, returning truncated raw');
-    return academicAnswer.substring(0, 500);
-  }
-
   const userPrompt = `目標應用場景：${targetContext}\n\n學術 NLP 建議：\n${academicAnswer}\n\n請轉換成 Karen 風格的寫作 hint：`;
 
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 60000);
-
-    // GPT-5 系列：不支援自訂 temperature；reasoning token 吃 completion 額度，
-    // 上限給 4096 避免推理吃光後正文變空
-    const r = await fetch(AI_CHAT_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: 'gpt-5.6-terra',
-        messages: [
-          { role: 'system', content: TRANSLATE_SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
-        max_completion_tokens: 4096,
-      }),
-      signal: ctrl.signal,
-    });
-    clearTimeout(timer);
+    const r = await subscriptionCopy('academic-to-karen', [
+      { role: 'system', content: TRANSLATE_SYSTEM_PROMPT },
+      { role: 'user', content: userPrompt },
+    ], AbortSignal.timeout(180000));
+    if (!r.ok) return academicAnswer.substring(0, 500);
 
     const data = (await r.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -780,8 +757,8 @@ export async function academicToKaren(
     if (usage) {
       reportUsage({
         feature: 'academic-to-karen',
-        provider: AI_PROVIDER,
-        model: data.model || 'gpt-5.6-terra',
+        provider: COPY_PROVIDER,
+        model: data.model || COPY_MODEL,
         promptTokens: usage.prompt_tokens,
         completionTokens: usage.completion_tokens,
       });

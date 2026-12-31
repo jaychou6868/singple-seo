@@ -1,3 +1,4 @@
+import { COPY_MODEL } from './services/aiGateway.js';
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
@@ -24,7 +25,7 @@ app.use('*', cors({
 app.use('/public/*', serveStatic({ root: './src/' }));
 
 // Health check
-app.get('/health', (c) => c.json({ ok: true }));
+app.get('/health', (c) => c.json({ ok: true, copy: { model: COPY_MODEL, subscription_only: true, configured: !!process.env.AI_GATEWAY_KEY?.trim() } }));
 
 // Serve SEO page directly
 app.get('/seo', async (c) => {

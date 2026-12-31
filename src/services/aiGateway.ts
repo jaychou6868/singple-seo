@@ -1,19 +1,4 @@
-// ---------------------------------------------------------------------------
-// AI 呼叫出口：ChatGPT 訂閱橋接（singple-chatgpt-bridge）
-//
-// 2026-08-14 起本服務的文字生成可改走 Karen 的 ChatGPT Team 訂閱額度，
-// 不再產生 OpenAI 按量費用。橋接對外長得跟 OpenAI API 一樣，呼叫端寫法不用改。
-//
-// ⚠️ 切換由「有沒有設 AI_GATEWAY_KEY」決定，而不是由程式碼寫死：
-//   - 沒設 → 照舊打真正的 OpenAI API，行為完全不變
-//   - 有設 → 走橋接，用訂閱額度
-//
-// 這樣「部署程式碼」和「實際切換」就分開了：先部署不會有任何影響，
-// 等環境變數設好才生效；要回退也只要刪掉 AI_GATEWAY_KEY，不用重新部署。
-//
-// 音軌轉錄（TRANSCRIBE_BACKEND=openai 時）2026-12-28 起也走這裡的橋接，見 transcribe-openai.ts。
-// ---------------------------------------------------------------------------
-
+// 音訊轉錄沿用原設定，文字文案只使用下方的 subscriptionCopy。
 const OPENAI_DIRECT = 'https://api.openai.com/v1/chat/completions';
 
 /** 同專案內走 Zeabur 內網，不繞公網；本機開發時用公開網址。 */
@@ -34,3 +19,26 @@ export const AI_CHAT_KEY = process.env.AI_GATEWAY_KEY || process.env.OPENAI_API_
 /** 埋點該標的 provider——走橋接是訂閱制（成本 0），否則仍是按量。 */
 export const AI_PROVIDER: 'chatgpt-subscription' | 'openai' =
   USING_GATEWAY ? 'chatgpt-subscription' : 'openai';
+
+export const COPY_MODEL = 'gpt-6.3-astra';
+export const COPY_PROVIDER = 'chatgpt-subscription' as const;
+
+export function subscriptionCopy(
+  feature: string, messages: Record<string, unknown>[], signal: AbortSignal,
+): Promise<Response> {
+  const key = process.env.AI_GATEWAY_KEY?.trim();
+  if (!key) throw new Error('未設定 AI_GATEWAY_KEY，停止生成文案');
+  const url = new URL('/v1/subscription/chat/completions', process.env.AI_GATEWAY_URL || 'https://bridge.thisissingple.com');
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hostname === 'api.openai.com') {
+    throw new Error('AI_GATEWAY_URL 必須是訂閱橋接');
+  }
+  return fetch(url, {
+    method: 'POST', signal, redirect: 'error',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+      'X-Bridge-Feature': feature,
+    },
+    body: JSON.stringify({ model: COPY_MODEL, reasoning_effort: 'high', messages }),
+  });
+}

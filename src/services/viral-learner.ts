@@ -4,7 +4,7 @@
  * 每週一 09:00 (台灣時間) 自動執行：
  * 1. 搜尋 7 個類目的 YouTube 熱門影片
  * 2. 過濾超額表現影片（觀看數 > 頻道平均 3 倍）
- * 3. Gemini 分析標題模式
+ * 3. GPT-6.3 Astra 分析標題模式
  * 4. 更新 Supabase 知識庫
  */
 
@@ -12,16 +12,12 @@ import { createClient } from '@supabase/supabase-js';
 import { nanoid } from 'nanoid';
 import { extractPatterns } from './nlp_kb_client.js';
 import { reportUsage } from './usage-reporter.js';
-import { AI_CHAT_URL, AI_CHAT_KEY, AI_PROVIDER } from './aiGateway.js';
+import { subscriptionCopy, COPY_MODEL, COPY_PROVIDER } from './aiGateway.js';
 import { fixSourChar } from './sour-char.js';
 
 // ── Config ──────────────────────────────────────────────────
 
 const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY || '';
-// 2026-07-10 Gemini key 全作廢 → 標題模式分析改 gpt-5.6-terra（與 seo-video.ts 同步遷移）
-const OPENAI_API_KEY = AI_CHAT_KEY;
-const OPENAI_MODEL = 'gpt-5.6-terra';
-
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
@@ -233,25 +229,11 @@ ${titlesText}
 
 輸出 JSON 陣列。`;
 
-  // GPT-5 系列：不支援自訂 temperature、要用 max_completion_tokens
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 300000);
 
   try {
-    const res = await fetch(AI_CHAT_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${OPENAI_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: OPENAI_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        max_completion_tokens: 16384,
-      }),
-      signal: controller.signal,
-    });
-
+    const res = await subscriptionCopy('viral-learner', [{ role: 'user', content: prompt }], controller.signal);
     const data = await res.json() as any;
 
     // Report AI usage (fire-and-forget).
@@ -259,8 +241,8 @@ ${titlesText}
     if (usage) {
       reportUsage({
         feature: 'viral-learner',
-        provider: AI_PROVIDER,
-        model: data?.model || OPENAI_MODEL,
+        provider: COPY_PROVIDER,
+        model: data?.model || COPY_MODEL,
         promptTokens: usage.prompt_tokens,
         completionTokens: usage.completion_tokens,
       });
@@ -269,7 +251,7 @@ ${titlesText}
     const text = data?.choices?.[0]?.message?.content || '';
 
     if (!res.ok || !text) {
-      console.error(`[Viral Learner] ${OPENAI_MODEL} returned no text: ${JSON.stringify(data).substring(0, 200)}`);
+      console.error(`[Viral Learner] ${COPY_MODEL} returned no text: ${JSON.stringify(data).substring(0, 200)}`);
       return [];
     }
 
