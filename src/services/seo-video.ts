@@ -2,24 +2,8 @@
  * SEO Video Service — 影片 SEO 文案 + YouTube 標題生成
  *
  * 流程：前端直傳 GCS → 服務端下載 → ffmpeg 抽音軌/截圖 →
- *       faster-whisper 容器內轉錄 → gpt-5.6-terra 分析＋生成
- *
- * 2026-07-10 從 Gemini 全面遷移到 OpenAI：Google 帳務事故後所有 Gemini key
- * 作廢（400 API_KEY_INVALID），Karen 拍板改用 gpt-5.6-terra（5.6 家族中階層）。
- * GPT-5.6 全家族（sol/terra/luna）都不支援原生影片/音訊輸入（官方 modality 表
- * video ✗ audio ✗，實測丟 mp4 回 400 invalid_image_format），故影片理解改為
- * 「轉錄文字＋畫面截圖」組合。
- *
- * 2026-08-14 全面脫離 OpenAI 按量計費：
- *   - 文字生成 → ChatGPT 訂閱橋接（見 aiGateway.ts）
- *   - 音軌轉錄 → 容器內 faster-whisper（見 scripts/transcribe.py）
- * 起因是按量帳號餘額歸零（429 credit_balance_exhausted），轉錄整條是壞的。
- * 訂閱端點沒有轉錄介面，所以轉錄不是「改省錢」而是「改成能跑」。
- * 預設不需要 OPENAI_API_KEY；只有 TRANSCRIBE_BACKEND=openai（2026-11-23 新主機）轉錄才用到。
- *
- * 生成: gpt-5.6-terra（走訂閱額度，成本 0）
- * 審核: gpt-5.6-terra NLP 審核
- * 轉錄: faster-whisper large-v3-turbo（容器內 CPU，免費）
+ *       語音轉錄 → GPT-6.3 Astra 高（ChatGPT 訂閱）分析、產文案和審稿
+ * 文字模型設定見 aiGateway.ts，音軌轉錄仍依 TRANSCRIBE_BACKEND。
  * 編號: YouTube Data API v3
  */
 
@@ -36,7 +20,7 @@ import type { CaptionDNA } from './dna-tracker.js';
 import { preHint, postReview } from './nlp_kb_client.js';
 import { reportUsage } from './usage-reporter.js';
 import { TRANSCRIBE_BACKEND, transcribeVideoOpenAI } from './transcribe-openai.js';
-import { AI_CHAT_URL, AI_CHAT_KEY, AI_PROVIDER } from './aiGateway.js';
+import { subscriptionCopy, COPY_MODEL, COPY_PROVIDER } from './aiGateway.js';
 import { CHANNEL_SUFFIX, EPISODE_TAIL_PREFIX, maxEpisodeFromTitles, uploadsPlaylistUrl } from './episode-number.js';
 import { fixSourChar } from './sour-char.js';
 
@@ -51,7 +35,6 @@ const YOUTUBE_CHANNEL_ID = 'UCo3Z0bh4OnwPL5z4rMwNqbg';
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
-const OPENAI_MODEL = 'gpt-5.6-terra';
 
 // 容器內轉錄。模型與參數在 scripts/transcribe.py，這裡只負責叫它。
 const TRANSCRIBE_SCRIPT = path.join(
@@ -116,21 +99,16 @@ export async function deleteGcsObject(gcsUri: string): Promise<void> {
   console.log(`[SEO] GCS deleted: ${path}`);
 }
 
-// ── OpenAI API（gpt-5.6-terra）───────────────────────────────
+// ── 文案訂閱入口───────────────────────────────
 // GPT-5 系列雷點：不支援自訂 temperature/top_p（硬塞回 400）、
 // 要用 max_completion_tokens 不是 max_tokens。
 
-async function callLuna(
+async function callAstra(
   prompt: string,
   systemPrompt?: string,
   feature = 'seo-video',
   imageDataUrls: string[] = [],
 ): Promise<string> {
-  // 檢查實際會用到的那把（走橋接是 AI_GATEWAY_KEY，沒設才退回 OPENAI_API_KEY）。
-  // 以前這裡檢查 OPENAI_API_KEY，但呼叫時用的是 AI_CHAT_KEY——只設橋接金鑰時
-  // 會誤報「未設定」讓功能整個不能用。
-  if (!AI_CHAT_KEY) throw new Error('AI_GATEWAY_KEY / OPENAI_API_KEY 皆未設定');
-
   const userContent: unknown = imageDataUrls.length
     ? [
         ...imageDataUrls.map((url) => ({ type: 'image_url', image_url: { url } })),
@@ -146,20 +124,7 @@ async function callLuna(
   const timeout = setTimeout(() => controller.abort(), 300000);
 
   try {
-    const res = await fetch(AI_CHAT_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${AI_CHAT_KEY}`,
-      },
-      body: JSON.stringify({
-        model: OPENAI_MODEL,
-        messages,
-        max_completion_tokens: 16384,
-      }),
-      signal: controller.signal,
-    });
-
+    const res = await subscriptionCopy(feature, messages, controller.signal);
     const data = await res.json() as Record<string, any>;
 
     // Report AI usage (fire-and-forget).
@@ -167,8 +132,8 @@ async function callLuna(
     if (usage) {
       reportUsage({
         feature,
-        provider: AI_PROVIDER,
-        model: data?.model || OPENAI_MODEL,
+        provider: COPY_PROVIDER,
+        model: data?.model || COPY_MODEL,
         promptTokens: usage.prompt_tokens,
         completionTokens: usage.completion_tokens,
       });
@@ -176,7 +141,7 @@ async function callLuna(
 
     const text = data?.choices?.[0]?.message?.content;
     if (!res.ok || !text) {
-      throw new Error(`${OPENAI_MODEL} returned no text: ${JSON.stringify(data).substring(0, 200)}`);
+      throw new Error(`${COPY_MODEL} returned no text: ${JSON.stringify(data).substring(0, 200)}`);
     }
     return fixSourChar(text);
   } finally {
@@ -413,7 +378,7 @@ ${transcript.substring(0, 12000)}
 ## 影片描述
 ${description || '（無）'}`;
 
-    const analysis = await callLuna(analysisPrompt, undefined, 'seo-video', frameUrls);
+    const analysis = await callAstra(analysisPrompt, undefined, 'seo-video', frameUrls);
     return { analysis, transcript };
   } finally {
     rm(workDir, { recursive: true, force: true }).catch(() => {});
@@ -492,7 +457,7 @@ ${videoAnalysis ? `## 影片分析\n${videoAnalysis.substring(0, 1000)}` : ''}
 
 ${description ? `## 描述\n${description}` : ''}`;
 
-  const raw = await callLuna(userPrompt, systemPrompt, 'seo-video');
+  const raw = await callAstra(userPrompt, systemPrompt, 'seo-video');
   return parseJsonResponse(raw);
 }
 
@@ -542,7 +507,7 @@ ${content.substring(0, 500)}
   "suggestions": "改進建議"
 }`;
 
-  const raw = await callLuna(prompt, undefined, 'seo-video');
+  const raw = await callAstra(prompt, undefined, 'seo-video');
   const review = parseJsonResponse(raw);
   if (!review) return caption;
 
@@ -648,7 +613,7 @@ ${diversityConstraint}
 [{"title":"標題","skeleton_id":"骨架ID","angle":"角度","why":"原因","char_count":30}]
 共 5 個。`;
 
-  const raw = await callLuna(prompt, undefined, 'seo-video');
+  const raw = await callAstra(prompt, undefined, 'seo-video');
   return parseJsonResponse(raw) as Record<string, unknown>[] | null;
 }
 
@@ -688,7 +653,7 @@ ${content.substring(0, 1000)}
 ## 輸出 JSON 陣列
 [{"index":0,"original_title":"xxx","overall":"pass/revise","revised_title":"修改版","note":"說明"}]`;
 
-  const raw = await callLuna(prompt, undefined, 'seo-video');
+  const raw = await callAstra(prompt, undefined, 'seo-video');
   const reviews = parseJsonResponse(raw) as any[] | null;
   if (!reviews) return titles;
 
@@ -824,7 +789,7 @@ export async function processVideoSeo(
   ]);
   let caption = captionRaw;
   if (!caption) throw new Error('SEO caption generation failed');
-  caption.source_model = OPENAI_MODEL;
+  caption.source_model = COPY_MODEL;
   let titles = titlesRaw || [];
 
   // NLP review caption + titles IN PARALLEL
@@ -884,7 +849,7 @@ export async function processVideoSeo(
     caption: caption,
     titles: titles,
     episode_number: episodeNumber,
-    model_used: OPENAI_MODEL,
+    model_used: COPY_MODEL,
     video_type: job.video_type || 'auto',
     updated_at: new Date().toISOString(),
   }).eq('id', jobId);
